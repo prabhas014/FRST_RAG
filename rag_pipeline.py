@@ -5,6 +5,7 @@ from google import genai
 from dotenv import load_dotenv
 from pypdf import PdfReader
 import docx
+from rank_bm25 import BM25Okapi
 
 # Load environment variables from .env file
 load_dotenv()
@@ -70,7 +71,7 @@ def extract_text_from_txt(filepath: str) -> str:
         print(f"Error reading TXT {filepath}: {e}")
         return ""
 
-def phase_1_ingestion(directory_path: str, collection_name: str) -> chromadb.Collection:
+def phase_1_ingestion(directory_path: str, collection_name: str):
     print(f"\n[PHASE 1] Initiating Ingestion from directory: {directory_path}...")
     
     # 1. Load documents from directory
@@ -102,8 +103,11 @@ def phase_1_ingestion(directory_path: str, collection_name: str) -> chromadb.Col
         file_chunks = [chunk.strip() for chunk in text.split('\n\n') if chunk.strip()]
         all_chunks.extend(file_chunks)
     
-    # 3. Create or get the vector database collection
-    collection = db_client.get_or_create_collection(name=collection_name)
+    # 3. Create or get the vector database collection (Explicitly use Cosine Similarity)
+    collection = db_client.get_or_create_collection(
+        name=collection_name,
+        metadata={"hnsw:space": "cosine"}
+    )
     
     if not all_chunks:
         print("[WARNING] No content to vectorize.")
@@ -131,29 +135,125 @@ def phase_1_ingestion(directory_path: str, collection_name: str) -> chromadb.Col
         ids=ids
     )
     
-    print("[SUCCESS] Phase 1 Complete. Knowledge base vectorized and stored in ChromaDB!")
-    return collection
+    # 5. Build BM25 Index for Hybrid Search
+    print("[INFO] Building BM25 sparse index...")
+    tokenized_chunks = [chunk.lower().split() for chunk in all_chunks]
+    bm25 = BM25Okapi(tokenized_chunks)
+    
+    print("[SUCCESS] Phase 1 Complete. Knowledge base vectorized and stored in ChromaDB and BM25!")
+    return collection, bm25, all_chunks
 
 
 # ==============================================================================
 # PHASE 2: RETRIEVAL (Query -> Embedding -> Vector Search)
 # ==============================================================================
 
-def phase_2_retrieval(query: str, collection: chromadb.Collection, top_k: int = 2) -> list[str]:
-    print(f"\n[PHASE 2] Initiating Retrieval for query: '{query}'...")
+# ==============================================================================
+# PHASE 1.5: QUERY OPTIMIZATION
+# ==============================================================================
+
+def optimize_query(query: str) -> str:
+    print("\n[PHASE 1.5] Optimizing Query...")
+    prompt = f"Optimize this search query to improve retrieval from a vector database. Extract keywords, synonyms, and core concepts. Do not answer the query. Query: {query}"
+    try:
+        response = client.models.generate_content(
+            model='gemini-3.1-flash-lite',
+            contents=prompt,
+            config=genai.types.GenerateContentConfig(temperature=0.3)
+        )
+        optimized = response.text.strip()
+        print(f"[INFO] Optimized Query: {optimized}")
+        return optimized
+    except Exception as e:
+        print(f"[WARNING] Query optimization failed: {e}. Using original query.")
+        return query
+
+
+# ==============================================================================
+# PHASE 2: RETRIEVAL (Hybrid Search: Dense + Sparse + RRF)
+# ==============================================================================
+
+def phase_2_retrieval(query: str, collection: chromadb.Collection, bm25: BM25Okapi, all_chunks: list[str], top_k: int = 10) -> list[str]:
+    print(f"\n[PHASE 2] Initiating Hybrid Retrieval...")
     
-    # 1. Embed the user's question into the SAME vector space as the documents
+    # 1. Cosine Similarity Search (Dense)
     query_embedding = get_embedding(query)
-    
-    # 2. Perform Cosine Similarity vector search in ChromaDB
-    results = collection.query(
+    n_docs = min(len(all_chunks), 50)
+    dense_results = collection.query(
         query_embeddings=[query_embedding],
-        n_results=top_k
+        n_results=n_docs
     )
     
-    retrieved_chunks = results['documents'][0]
-    print(f"[INFO] Retrieved {len(retrieved_chunks)} semantically relevant chunks from the database.")
-    return retrieved_chunks
+    dense_chunks = dense_results['documents'][0]
+    dense_ranks = {chunk: rank for rank, chunk in enumerate(dense_chunks)}
+    
+    # 2. Keyword Search (Sparse BM25)
+    tokenized_query = query.lower().split()
+    bm25_scores = bm25.get_scores(tokenized_query)
+    sparse_ranked_indices = sorted(range(len(bm25_scores)), key=lambda i: bm25_scores[i], reverse=True)
+    sparse_ranks = {all_chunks[i]: rank for rank, i in enumerate(sparse_ranked_indices[:n_docs])}
+    
+    # 3. Reciprocal Rank Fusion (RRF)
+    k = 60
+    rrf_scores = {}
+    
+    for chunk in all_chunks:
+        dense_score = 1.0 / (k + dense_ranks.get(chunk, n_docs)) if chunk in dense_ranks else 0.0
+        sparse_score = 1.0 / (k + sparse_ranks.get(chunk, n_docs)) if chunk in sparse_ranks else 0.0
+        if dense_score > 0 or sparse_score > 0:
+            rrf_scores[chunk] = dense_score + sparse_score
+            
+    hybrid_ranked_chunks = sorted(rrf_scores.keys(), key=lambda chunk: rrf_scores[chunk], reverse=True)
+    retrieved = hybrid_ranked_chunks[:top_k]
+    
+    print(f"[INFO] Retrieved top {len(retrieved)} chunks via Hybrid Search.")
+    return retrieved
+
+
+# ==============================================================================
+# PHASE 2.5: RE-RANKING (Zero-Shot LLM Scoring)
+# ==============================================================================
+
+def rerank_chunks(query: str, chunks: list[str], top_k: int = 3) -> list[str]:
+    print(f"\n[PHASE 2.5] Initiating LLM Zero-Shot Re-ranking...")
+    if not chunks:
+        return []
+        
+    prompt = f"Given the user query: '{query}', rate the relevance of the following text chunks on a scale of 0 to 10. Only return the ratings as a comma-separated list of numbers (e.g., 8, 2, 9, 0). Do not include any other text.\n\n"
+    for i, chunk in enumerate(chunks):
+        prompt += f"Chunk {i+1}:\n{chunk}\n\n"
+        
+    try:
+        response = client.models.generate_content(
+            model='gemini-3.1-flash-lite',
+            contents=prompt,
+            config=genai.types.GenerateContentConfig(temperature=0.1)
+        )
+        scores_str = response.text.replace(' ', '').replace('\\n', '').strip().split(',')
+        scores = []
+        for s in scores_str:
+            try:
+                scores.append(float(s))
+            except:
+                pass
+                
+        if len(scores) != len(chunks):
+            print(f"[WARNING] Re-ranker returned {len(scores)} scores for {len(chunks)} chunks. Skipping re-rank.")
+            return chunks[:top_k]
+            
+        chunk_scores = list(zip(chunks, scores))
+        chunk_scores.sort(key=lambda x: x[1], reverse=True)
+        print(f"[INFO] Re-ranker scores: {[score for _, score in chunk_scores]}")
+        
+        best_chunks = [chunk for chunk, score in chunk_scores if score >= 3.0][:top_k]
+        if not best_chunks:
+            best_chunks = [chunk_scores[0][0]]
+            
+        print(f"[INFO] Filtered down to {len(best_chunks)} highly relevant chunks.")
+        return best_chunks
+    except Exception as e:
+        print(f"[WARNING] Re-ranking failed: {e}. Using unranked chunks.")
+        return chunks[:top_k]
 
 
 # ==============================================================================
@@ -216,11 +316,11 @@ if __name__ == "__main__":
         exit(1)
         
     # --- Execute Phase 1 ---
-    collection = phase_1_ingestion(KB_DIR, COLLECTION_NAME)
+    collection, bm25_index, all_chunks = phase_1_ingestion(KB_DIR, COLLECTION_NAME)
     
     # --- Interactive Loop ---
     print("\n" + "="*60)
-    print("Interactive RAG System Ready!")
+    print("Advanced RAG System Ready!")
     print("Type 'exit' or 'quit' to stop.")
     print("="*60)
     
@@ -234,8 +334,12 @@ if __name__ == "__main__":
             if not user_query.strip():
                 continue
                 
-            retrieved_context = phase_2_retrieval(user_query, collection)
-            answer = phase_3_generation(user_query, retrieved_context)
+            # Pipeline Flow
+            optimized_query = optimize_query(user_query)
+            hybrid_chunks = phase_2_retrieval(optimized_query, collection, bm25_index, all_chunks, top_k=10)
+            reranked_chunks = rerank_chunks(user_query, hybrid_chunks, top_k=3)
+            answer = phase_3_generation(user_query, reranked_chunks)
+            
             print(f"\n[AI]:\n{answer}\n")
             
         except KeyboardInterrupt:
