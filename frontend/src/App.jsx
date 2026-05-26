@@ -27,8 +27,10 @@ function App() {
     setInput('');
     setLoading(true);
 
+    const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+
     try {
-      const res = await fetch('http://localhost:8000/api/chat', {
+      const res = await fetch(`${API_BASE}/api/chat`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json'
@@ -53,8 +55,10 @@ function App() {
     formData.append('file', file);
     setUploading(true);
 
+    const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+
     try {
-      const res = await fetch('http://localhost:8000/api/upload', {
+      const res = await fetch(`${API_BASE}/api/upload`, {
         method: 'POST',
         body: formData
       });
