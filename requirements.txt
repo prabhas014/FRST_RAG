@@ -4,3 +4,6 @@ python-dotenv
 pypdf
 python-docx
 rank_bm25
+fastapi
+uvicorn
+python-multipart
