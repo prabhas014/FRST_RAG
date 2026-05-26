@@ -23,7 +23,7 @@ app = FastAPI()
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -68,18 +68,21 @@ def chat_endpoint(request: ChatRequest):
 async def upload_file(file: UploadFile = File(...)):
     global collection, bm25_index, all_chunks
     
-    if not os.path.exists(KB_DIR):
-        os.makedirs(KB_DIR)
+    try:
+        if not os.path.exists(KB_DIR):
+            os.makedirs(KB_DIR)
+            
+        file_path = os.path.join(KB_DIR, file.filename)
+        with open(file_path, "wb") as buffer:
+            shutil.copyfileobj(file.file, buffer)
+            
+        # Re-ingest
+        print(f"Re-indexing knowledge base after uploading {file.filename}...")
+        collection, bm25_index, all_chunks = phase_1_ingestion(KB_DIR, COLLECTION_NAME)
         
-    file_path = os.path.join(KB_DIR, file.filename)
-    with open(file_path, "wb") as buffer:
-        shutil.copyfileobj(file.file, buffer)
-        
-    # Re-ingest
-    print(f"Re-indexing knowledge base after uploading {file.filename}...")
-    collection, bm25_index, all_chunks = phase_1_ingestion(KB_DIR, COLLECTION_NAME)
-    
-    return {"message": f"Successfully uploaded {file.filename} and re-indexed knowledge base."}
+        return {"message": f"Successfully uploaded {file.filename} and re-indexed knowledge base."}
+    except Exception as e:
+        return {"message": f"Failed to upload or parse file: {str(e)}"}
 
 if __name__ == "__main__":
     uvicorn.run("api:app", host="0.0.0.0", port=8000, reload=True)
