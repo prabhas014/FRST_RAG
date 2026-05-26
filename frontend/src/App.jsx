@@ -62,10 +62,20 @@ function App() {
         method: 'POST',
         body: formData
       });
+      
+      if (!res.ok) {
+        let errorText = res.statusText;
+        try {
+          const errData = await res.json();
+          errorText = JSON.stringify(errData);
+        } catch(e) {}
+        throw new Error(`Server returned ${res.status}: ${errorText}`);
+      }
+      
       const data = await res.json();
-      setMessages(prev => [...prev, { role: 'ai', content: `System: ${data.message}` }]);
+      setMessages(prev => [...prev, { role: 'ai', content: `System: ${data.message || JSON.stringify(data)}` }]);
     } catch (err) {
-      setMessages(prev => [...prev, { role: 'ai', content: 'System: Failed to upload file.' }]);
+      setMessages(prev => [...prev, { role: 'ai', content: `System: Failed to upload file. Error: ${err.message}` }]);
     } finally {
       setUploading(false);
     }
