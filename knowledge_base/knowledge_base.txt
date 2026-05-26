@@ -1,0 +1,5 @@
+The Antigravity Engine Prototype (Code Name: Icarus) represents a breakthrough in modern physics. The primary fuel source used in the Antigravity Engine prototype is refined Element 115, which is bombarded with protons to generate a localized gravity distortion field.
+
+The cooling system of the Icarus prototype utilizes liquid nitrogen circulating at 200 liters per minute to maintain superconducting temperatures in the primary magnetic coils. If the temperature exceeds -150°C, an automatic shutdown sequence is initiated to prevent catastrophic containment failure.
+
+The lead engineer for the Icarus project is Dr. Elena Rostova, who previously pioneered the stabilization of micro-wormholes at the Geneva Institute. The project began in 2024 and achieved its first sustained levitation of a 50kg payload on March 12, 2026.
